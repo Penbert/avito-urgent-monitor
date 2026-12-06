@@ -1,5 +1,6 @@
 import asyncio
 import html
+import json
 import logging
 import os
 
@@ -27,6 +28,7 @@ SEARCH_QUERY = os.getenv("SEARCH_QUERY", "срочно")
 LOCATION = os.getenv("AVITO_LOCATION", "rossiya")
 CATEGORY = os.getenv("AVITO_CATEGORY", "avtomobili")
 DB_PATH = os.getenv("DB_PATH", "data.sqlite3")
+DEBUG_RESPONSE_PATH = os.getenv("DEBUG_RESPONSE_PATH", "debug_response.json")
 ENABLE_API_SCANS = os.getenv("ENABLE_API_SCANS", "false").casefold() in {
     "1", "true", "yes", "on"
 }
@@ -209,9 +211,24 @@ def _format_listing(item):
     return "\n".join(lines)
 
 
+def _save_debug_response(keyword_payload, badge_payload):
+    """Save raw API.SH responses for local inspection after an explicitly enabled scan."""
+    try:
+        debug_data = {
+            "keyword_response": keyword_payload,
+            "badge_response": badge_payload,
+        }
+        with open(DEBUG_RESPONSE_PATH, "w", encoding="utf-8") as file:
+            json.dump(debug_data, file, ensure_ascii=False, indent=2, default=str)
+        log.info("Saved API.SH debug response to %s", DEBUG_RESPONSE_PATH)
+    except Exception:
+        log.exception("Could not save API.SH debug response")
+
+
 async def run_scan(app: Application):
     keyword_payload = await asyncio.to_thread(_search_avito, SEARCH_QUERY)
     badge_payload = await asyncio.to_thread(_search_avito, None)
+    _save_debug_response(keyword_payload, badge_payload)
 
     merged = {}
     for source, payload in (("keyword", keyword_payload), ("badge", badge_payload)):
