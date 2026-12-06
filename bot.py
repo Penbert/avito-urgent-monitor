@@ -14,6 +14,10 @@ logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+# Telegram's HTTP client logs full request URLs, which contain the bot token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
 log = logging.getLogger("avito-monitor")
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
@@ -23,6 +27,15 @@ SEARCH_QUERY = os.getenv("SEARCH_QUERY", "срочно")
 LOCATION = os.getenv("AVITO_LOCATION", "rossiya")
 CATEGORY = os.getenv("AVITO_CATEGORY", "avtomobili")
 DB_PATH = os.getenv("DB_PATH", "data.sqlite3")
+ENABLE_API_SCANS = os.getenv("ENABLE_API_SCANS", "false").casefold() in {
+    "1", "true", "yes", "on"
+}
+
+# Filter IDs discovered in the user's API.SH response.
+YEAR_FILTER_ID = "164669"
+MILEAGE_FILTER_ID = "2687"
+MIN_YEAR = "2021"
+MAX_MILEAGE = "160000"
 
 API_URL = "https://api.api.sh/avito/v1/search"
 db = Database(DB_PATH)
@@ -102,6 +115,10 @@ def _search_avito(query=None):
         "category": CATEGORY,
         "sort": "newest",
         "page": 1,
+        # Avito numeric ranges: "2021-" = 2021 and newer;
+        # "-160000" = mileage up to 160,000 km.
+        f"params[{YEAR_FILTER_ID}]": f"{MIN_YEAR}-",
+        f"params[{MILEAGE_FILTER_ID}]": f"-{MAX_MILEAGE}",
     }
     if query:
         params["q"] = query
@@ -274,18 +291,28 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     recipients = db.get_chat_ids()
+    scans_state = "ВКЛЮЧЕНЫ" if ENABLE_API_SCANS else "ОТКЛЮЧЕНЫ"
     await update.message.reply_text(
-        "Мониторинг активен.\n"
-        f"Регион: {LOCATION}\n"
-        f"Категория: {CATEGORY}\n"
-        f"Поисковое слово: {SEARCH_QUERY}\n"
-        f"Интервал: {POLL_INTERVAL_MINUTES} мин.\n"
-        f"Зарегистрировано чатов: {len(recipients)}\n"
-        "Фильтры года и пробега пока не применены: сначала проверяем схему API."
+        "Мониторинг активен.\\n"
+        f"Регион: {LOCATION}\\n"
+        f"Категория: {CATEGORY}\\n"
+        f"Поисковое слово: {SEARCH_QUERY}\\n"
+        f"Интервал: {POLL_INTERVAL_MINUTES} мин.\\n"
+        f"Зарегистрировано чатов: {len(recipients)}\\n"
+        f"Год выпуска: от {MIN_YEAR}\\n"
+        f"Пробег: до {int(MAX_MILEAGE):,} км\\n"
+        f"Запросы API.SH: {scans_state}"
     )
 
 
 async def check_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not ENABLE_API_SCANS:
+        await update.message.reply_text(
+            "Запросы к API.SH сейчас отключены — кредиты не расходуются. "
+            "Для включения нужно установить ENABLE_API_SCANS=true в настройках хостинга."
+        )
+        return
+
     await update.message.reply_text("Запускаю проверку Авито…")
     try:
         total, sent, credits = await run_scan(context.application)
@@ -312,7 +339,11 @@ async def background_scanner(app: Application):
 
 
 async def post_init(app: Application):
-    app.bot_data["scanner_task"] = asyncio.create_task(background_scanner(app))
+    if ENABLE_API_SCANS:
+        app.bot_data["scanner_task"] = asyncio.create_task(background_scanner(app))
+        log.info("API.SH scans enabled; background scanner started")
+    else:
+        log.info("API.SH scans disabled; no credits will be spent")
 
 
 async def post_shutdown(app: Application):
