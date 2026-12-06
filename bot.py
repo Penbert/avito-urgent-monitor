@@ -2,7 +2,6 @@ import asyncio
 import html
 import logging
 import os
-from datetime import datetime, timezone
 
 import requests
 from telegram import Update
@@ -29,6 +28,73 @@ API_URL = "https://api.api.sh/avito/v1/search"
 db = Database(DB_PATH)
 
 
+def _log_filter_schema(payload):
+    """Log filter metadata returned by API.SH; does not assume filter IDs."""
+    containers = [("root", payload)]
+
+    # Some APIs wrap the actual response inside "data".
+    nested = payload.get("data")
+    if isinstance(nested, dict):
+        containers.append(("data", nested))
+
+    found_any = False
+    for container_name, container in containers:
+        filters = container.get("filters")
+        if filters is None:
+            log.info(
+                "API_FILTER_SCHEMA: container=%s filters field is absent; keys=%s",
+                container_name,
+                sorted(str(key) for key in container.keys()),
+            )
+            continue
+
+        if not isinstance(filters, list):
+            log.info(
+                "API_FILTER_SCHEMA: container=%s filters_type=%s",
+                container_name,
+                type(filters).__name__,
+            )
+            continue
+
+        log.info(
+            "API_FILTER_SCHEMA: container=%s filters_count=%s",
+            container_name,
+            len(filters),
+        )
+        for item in filters:
+            if not isinstance(item, dict):
+                continue
+
+            name = str(
+                item.get("name")
+                or item.get("title")
+                or item.get("label")
+                or ""
+            )
+            normalized = name.casefold()
+            if any(word in normalized for word in ("год", "пробег", "year", "mileage")):
+                found_any = True
+                # Log only schema metadata, not the full listing response.
+                log.info(
+                    "AUTO_FILTER_SCHEMA: %s",
+                    {
+                        "id": item.get("id"),
+                        "name": item.get("name"),
+                        "title": item.get("title"),
+                        "label": item.get("label"),
+                        "type": item.get("type"),
+                        "values": item.get("values"),
+                        "value": item.get("value"),
+                        "min": item.get("min"),
+                        "max": item.get("max"),
+                    },
+                )
+
+    if not found_any:
+        log.info(
+            "AUTO_FILTER_SCHEMA: no year/mileage filter names found in returned filter lists"
+        )
+
 
 def _search_avito(query=None):
     params = {
@@ -48,21 +114,15 @@ def _search_avito(query=None):
     )
     response.raise_for_status()
     payload = response.json()
-        filters = payload.get("filters", [])
-    for f in filters:
-        name = str(f.get("name") or "").casefold()
-        if "год" in name or "пробег" in name:
-            log.info(
-                "AUTO_FILTER_SCHEMA: %s",
-                {
-                    "id": f.get("id"),
-                    "name": f.get("name"),
-                    "type": f.get("type"),
-                    "values": f.get("values"),
-                },
-            )
+
+    if not isinstance(payload, dict):
+        raise RuntimeError("API.SH returned an unexpected response format")
+
     if payload.get("success") is False:
         raise RuntimeError(payload.get("error", "API.SH returned an error"))
+
+    # Temporary diagnostic: tells us whether the API exposes year/mileage filters.
+    _log_filter_schema(payload)
     return payload
 
 
@@ -73,7 +133,11 @@ def _badge_text(badges):
             if isinstance(badge, str):
                 parts.append(badge)
             elif isinstance(badge, dict):
-                parts.extend(str(v) for v in badge.values() if isinstance(v, (str, int, float)))
+                parts.extend(
+                    str(value)
+                    for value in badge.values()
+                    if isinstance(value, (str, int, float))
+                )
     elif isinstance(badges, str):
         parts.append(badges)
     return " ".join(parts)
@@ -88,11 +152,10 @@ def _is_urgent(item):
 
 
 def _extract_listings(payload):
-    # API.SH currently documents the result array as "listings".
     listings = payload.get("listings")
     if isinstance(listings, list):
         return listings
-    # Defensive fallback in case the response wrapper changes.
+
     for key in ("items", "results", "data"):
         value = payload.get(key)
         if isinstance(value, list):
@@ -106,10 +169,12 @@ def _format_listing(item):
     title = html.escape(str(item.get("title") or "Объявление Авито"))
     price = html.escape(str(item.get("price_text") or item.get("price") or "Цена не указана"))
     location = html.escape(str(item.get("location") or item.get("address") or "Место не указано"))
+
     description = str(item.get("description") or "").strip()
     if len(description) > 500:
         description = description[:497] + "..."
     description = html.escape(description)
+
     url = str(item.get("url") or "")
     safe_url = html.escape(url, quote=True)
     badges = html.escape(_badge_text(item.get("badges"))[:250])
@@ -127,11 +192,8 @@ def _format_listing(item):
     return "\n".join(lines)
 
 
-
 async def run_scan(app: Application):
-    # Search by the word "срочно" in the title/description.
     keyword_payload = await asyncio.to_thread(_search_avito, SEARCH_QUERY)
-    # Also inspect the newest general car listings for the dedicated urgency badge.
     badge_payload = await asyncio.to_thread(_search_avito, None)
 
     merged = {}
@@ -145,13 +207,17 @@ async def run_scan(app: Application):
 
     sent_count = 0
     recipients = db.get_chat_ids()
+    log.info("Telegram recipients registered: %s", len(recipients))
 
     for listing_id, item in merged.items():
         if db.was_sent(listing_id):
             continue
 
         if not recipients:
-            log.info("No Telegram chats registered yet; skipping notification for %s", listing_id)
+            log.info(
+                "No Telegram chats registered yet; skipping notification for %s",
+                listing_id,
+            )
             continue
 
         message = _format_listing(item)
@@ -172,17 +238,31 @@ async def run_scan(app: Application):
             db.mark_sent(listing_id, str(item.get("url") or ""))
             sent_count += 1
 
-    credits = int(keyword_payload.get("credits_used", 5) or 5) + int(badge_payload.get("credits_used", 5) or 5)
+    credits = int(keyword_payload.get("credits_used", 5) or 5) + int(
+        badge_payload.get("credits_used", 5) or 5
+    )
     log.info(
         "Scan complete: %s keyword results + badge scan, %s notifications, %s credits",
-        len(_extract_listings(keyword_payload)), sent_count, credits
+        len(_extract_listings(keyword_payload)),
+        sent_count,
+        credits,
     )
     return len(merged), sent_count, credits
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat is None or update.message is None:
+        return
+
     chat_id = update.effective_chat.id
     db.add_chat(chat_id)
+    recipients = db.get_chat_ids()
+    log.info(
+        "Telegram /start received; chat_id=%s; registered_chats=%s",
+        chat_id,
+        len(recipients),
+    )
+
     await update.message.reply_text(
         "Готово, этот чат подключён к мониторингу.\n\n"
         "Ищу объявления в категории «Автомобили» по всей России, "
@@ -193,12 +273,15 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    recipients = db.get_chat_ids()
     await update.message.reply_text(
         "Мониторинг активен.\n"
         f"Регион: {LOCATION}\n"
         f"Категория: {CATEGORY}\n"
         f"Поисковое слово: {SEARCH_QUERY}\n"
-        f"Интервал: {POLL_INTERVAL_MINUTES} мин."
+        f"Интервал: {POLL_INTERVAL_MINUTES} мин.\n"
+        f"Зарегистрировано чатов: {len(recipients)}\n"
+        "Фильтры года и пробега пока не применены: сначала проверяем схему API."
     )
 
 
@@ -214,11 +297,12 @@ async def check_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     except Exception as exc:
         log.exception("Manual scan failed")
-        await update.message.reply_text(f"Не удалось проверить Авито: {html.escape(str(exc)[:700])}")
+        await update.message.reply_text(
+            f"Не удалось проверить Авито: {html.escape(str(exc)[:700])}"
+        )
 
 
 async def background_scanner(app: Application):
-    # First scan begins immediately after the bot starts.
     while True:
         try:
             await run_scan(app)
