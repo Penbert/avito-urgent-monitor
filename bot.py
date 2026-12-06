@@ -48,6 +48,19 @@ def _search_avito(query=None):
     )
     response.raise_for_status()
     payload = response.json()
+        filters = payload.get("filters", [])
+    for f in filters:
+        name = str(f.get("name") or "").casefold()
+        if "год" in name or "пробег" in name:
+            log.info(
+                "AUTO_FILTER_SCHEMA: %s",
+                {
+                    "id": f.get("id"),
+                    "name": f.get("name"),
+                    "type": f.get("type"),
+                    "values": f.get("values"),
+                },
+            )
     if payload.get("success") is False:
         raise RuntimeError(payload.get("error", "API.SH returned an error"))
     return payload
